@@ -103,12 +103,11 @@ test('Min bet is the big blind; min raise is the size of the last raise', () => 
   assert.strictEqual(P.legal(s).minTo, 20);
 });
 
-test('Can’t check facing a bet; can’t fold or call when nothing to call', () => {
+test('Can’t check facing a bet; can’t call when nothing to call; folding is always allowed', () => {
   let s = P.startHand(game(['A', 'B', 'C']), 0);
   throws(() => A(s, 'A', 'check'), /call 10/);
   s = A(s, 'A', 'call'); s = A(s, 'B', 'call');
   throws(() => A(s, 'C', 'call'), /check/);
-  throws(() => A(s, 'C', 'fold'), /check/);
   throws(() => P.act(s, id(s, 'A'), 'check'), /C’s turn/);
 });
 

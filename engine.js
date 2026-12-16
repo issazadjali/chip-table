@@ -287,7 +287,6 @@
       else if (L.canCheck) action = 'check';
       else throw new Error('Can’t go all in now');
     }
-    if (action === 'fold' && !L.canCall) throw new Error('No bet to fold to — you can check for free');
     if (action === 'check' && !L.canCheck) throw new Error('You need to call ' + L.toCall + ' or fold');
     if (action === 'call' && !L.canCall) throw new Error('Nothing to call — check instead');
     if (action === 'raise') {

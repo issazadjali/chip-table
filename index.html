@@ -127,6 +127,14 @@ input[type=range]{width:100%;margin:14px 0 10px;accent-color:var(--gold);height:
 .banner{font-size:13px;color:var(--mute);text-align:center;padding:6px 10px}
 .empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:30px;pointer-events:none}
 .addseat{position:absolute;transform:translate(-50%,-50%);width:44px;height:44px;border-radius:50%;border:1.5px dashed rgba(255,255,255,.3);display:grid;place-items:center;color:rgba(255,255,255,.6);font-size:22px;background:rgba(0,0,0,.15)}
+#bigMsg{position:fixed;left:50%;top:42%;transform:translate(-50%,-50%) scale(.9);opacity:0;pointer-events:none;z-index:30;background:rgba(10,24,22,.96);border:2px solid var(--gold);border-radius:22px;padding:22px 26px;text-align:center;width:min(86vw,380px);box-shadow:0 20px 60px rgba(0,0,0,.6);transition:opacity .25s,transform .25s}
+#bigMsg.on{opacity:1;transform:translate(-50%,-50%) scale(1);pointer-events:auto}
+#bigMsg .bt{font-size:26px;font-weight:700;color:var(--gold);line-height:1.15}
+#bigMsg .bs{font-size:17px;margin-top:8px;color:var(--ink)}
+.streets{display:flex;gap:4px;justify-content:center;margin:2px 0 4px}
+.streets span{font-size:12px;padding:3px 9px;border-radius:9px;background:rgba(255,255,255,.06);color:var(--mute)}
+.streets span.on{background:var(--gold);color:#2a1d0c;font-weight:700}
+.streets span.done{color:rgba(255,255,255,.35);text-decoration:line-through}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 @media (min-width:700px){.dock{max-width:640px;margin:0 auto;width:100%}}
 </style>
@@ -179,6 +187,7 @@ input[type=range]{width:100%;margin:14px 0 10px;accent-color:var(--gold);height:
     <button class="icon" id="menuBtn" aria-label="Table menu"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
   </div>
   <div class="banner hide" id="banner"></div>
+  <div class="streets" id="streets"></div>
   <div class="stage" id="stage">
     <div class="tbl" id="tbl">
       <div class="felt"></div>
@@ -191,6 +200,7 @@ input[type=range]{width:100%;margin:14px 0 10px;accent-color:var(--gold);height:
 <div class="scrim" id="scrim"></div>
 <div class="sheet" id="sheet"><div class="grab"></div><div id="sheetBody"></div></div>
 <div class="toast" id="toast"></div>
+<div class="big" id="bigMsg" role="status"><div class="bt" id="bigT"></div><div class="bs" id="bigS"></div></div>
 
 <script src="https://unpkg.com/mqtt@5.14.1/dist/mqtt.min.js"></script>
 <script src="engine.js"></script>
@@ -255,11 +265,11 @@ const link = () => location.origin + location.pathname + '#' + code;
 
 function applyOp(s, op, args, v) {
   const now = Date.now();
-  const same = () => { if (v != null && v !== s.v) throw new Error('The table just changed. Check it and try again'); };
+  const same = () => { if (v != null && v !== s.v) throw new Error('The table changed before your tap arrived. Nothing happened, check and tap again'); };
   args = Array.isArray(args) ? args : [];
   switch (op) {
     case 'startHand': return Poker.startHand(s, now);
-    case 'act': return Poker.act(s, args[0], args[1], args[2]);
+    case 'act': same(); return Poker.act(s, args[0], args[1], args[2]);
     case 'award': same(); return Poker.award(s, args[0]);
     case 'undo': same(); return Poker.undo(s);
     case 'setStack': same(); return Poker.setStack(s, args[0], args[1]);
@@ -378,11 +388,24 @@ function showGame() {
   $('home').classList.add('hide'); $('game').classList.remove('hide');
   $('codeLbl').textContent = code;
 }
+let bigT;
+function big(title, sub, ms) {
+  $('bigT').textContent = title; $('bigS').textContent = sub || '';
+  $('bigMsg').classList.add('on'); clearTimeout(bigT);
+  bigT = setTimeout(() => $('bigMsg').classList.remove('on'), ms || 3500);
+  try { navigator.vibrate && navigator.vibrate([80, 60, 80]); } catch (e) {} clink(3);
+}
+$('bigMsg').onclick = () => $('bigMsg').classList.remove('on');
 function onChange(prev, s) {
+  const PH = { flop: ['Betting round over', 'Deal the FLOP (3 cards)'], turn: ['Betting round over', 'Deal the TURN (1 card)'], river: ['Betting round over', 'Deal the RIVER (1 card)'] };
+  const ph0 = prev.hand && prev.hand.phase, ph1 = s.hand && s.hand.phase;
+  if (s.hand && ph0 && ph0 !== ph1) {
+    if (PH[ph1]) big(PH[ph1][0], PH[ph1][1]);
+    else if (ph1 === 'showdown') big(s.hand.runout ? 'Everyone is all in' : 'Betting is over', s.hand.runout ? 'Deal the rest of the board, show cards, then tap the winner' : 'Show your cards, then tap the winner', 5000);
+  }
+  if (prev.hand && !s.hand && s.last) big('Hand #' + s.last.no + ' is over', resultText(s, s.last.res), 5000);
   const ph = prev.hand && prev.hand.phase, nh = s.hand && s.hand.phase;
-  if (s.hand && ph !== nh && nh !== 'preflop') { const m = { flop: 'Deal the flop', turn: 'Deal the turn', river: 'Deal the river', showdown: s.hand.runout ? 'All in — deal out the board' : 'Showdown' }[nh]; if (m) toast(m); }
   if (s.hand && s.hand.toAct && s.hand.toAct === me && (!prev.hand || prev.hand.toAct !== me)) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(60); } catch (e) {} }
-  if (prev.hand && !s.hand && s.last) toast(resultText(s, s.last.res));
   if (s.hand && (!prev.hand || prev.hand.toAct !== s.hand.toAct)) { picks = null; raiseTo = null; raiseOpen = false; }
 }
 function resultText(s, res) {
@@ -446,6 +469,8 @@ function render() {
   const s = S, h = s.hand, tbl = $('tbl');
   sizeTable();
   const L = Poker.legal(s);
+  const order = ['preflop', 'flop', 'turn', 'river'], pi = h ? (h.phase === 'showdown' ? 4 : order.indexOf(h.phase)) : -1;
+  $('streets').innerHTML = h ? ['Pre-flop', 'Flop', 'Turn', 'River', 'Winner'].map((x, i) => '<span class="' + (i === pi ? 'on' : i < pi ? 'done' : '') + '">' + x + '</span>').join('') : '<span class="on">Between hands</span>';
   const b = Poker.blinds(s, Date.now());
   const cur = h ? { sb: h.sb, bb: h.bb, ante: h.ante } : b;
   let timer = '';
@@ -546,7 +571,12 @@ function placeDealer(pos, tbl) {
 function hideDealer() { const d = document.getElementById('dealer'); if (d) d.style.display = 'none'; }
 
 const nameOf = (id) => (S.players.find((p) => p.id === id) || {}).name || '?';
-let dockKey = '', dockLock = 0;
+let dockKey = '', dockLock = 0, armed = null;
+function confirmAll(btn, txt) {
+  if (armed === btn && Date.now() - armed.t < 4000) { armed = null; return true; }
+  armed = btn; armed.t = Date.now(); btn.textContent = txt; btn.style.background = '#c0473b'; btn.style.color = '#fff';
+  return false;
+}
 const locked = () => Date.now() < dockLock; // ignore taps right after the buttons change (stops accidental double taps)
 function renderDock(L) {
   const s = S, h = s.hand, d = $('dock');
@@ -583,7 +613,7 @@ function renderDock(L) {
   const potNow = Poker.potTotal(h);
   if (raiseTo == null || raiseTo < L.minTo || raiseTo > L.maxTo) raiseTo = L.minTo;
   let html = '<div class="say">' + (L.id === me ? '<b>Your turn</b>' : who) + (toCall ? ' · <span class="num">' + fmt(toCall) + '</span> to call' : '') + '</div><div class="acts">';
-  html += L.canCall ? '<button class="btn red" data-a="fold">Fold</button>' : '<button class="btn" disabled>Fold</button>';
+  html += '<button class="btn red" data-a="fold">Fold</button>';
   html += L.canCheck ? '<button class="btn" data-a="check">Check</button>' : '<button class="btn" data-a="call">' + (L.callAllIn ? 'All in' : 'Call') + '<small class="num">' + fmt(toCall) + '</small></button>';
   html += L.canRaise ? '<button class="btn pri" data-a="openraise">' + (L.isBet ? 'Bet' : 'Raise') + '</button>' : '<button class="btn" disabled>' + (L.isBet ? 'Bet' : 'Raise') + '</button>';
   html += '</div>';
@@ -608,6 +638,7 @@ function renderDock(L) {
     if (a === 'openraise') { raiseOpen = !raiseOpen; $('rbox').classList.toggle('hide', !raiseOpen); upd(); return; }
     raiseOpen = false;
     const id = L.id;
+    if (a === 'call' && L.callAllIn && !confirmAll(b, 'Tap again: ALL IN ' + fmt(L.toCall))) return;
     commit('act', [id, a]); clink(a === 'call' ? 2 : 1);
   });
   if (L.canRaise) {
@@ -616,7 +647,7 @@ function renderDock(L) {
     d.querySelectorAll('[data-p]').forEach((b) => b.onclick = () => { raiseTo = +b.dataset.p; upd(); });
     $('rRange').oninput = (e) => { raiseTo = +e.target.value; upd(); };
     $('rIn').onchange = (e) => { const v = Math.floor(+e.target.value); raiseTo = Math.max(L.minTo, Math.min(L.maxTo, v || L.minTo)); upd(); };
-    $('rGo').onclick = () => { if (locked()) return; const id = L.id, to = raiseTo; raiseOpen = false; commit('act', [id, 'raise', to]); clink(3); };
+    $('rGo').onclick = (ev) => { if (locked()) return; if (raiseTo >= L.maxTo && !confirmAll(ev.currentTarget, 'Tap again: ALL IN ' + fmt(L.maxTo))) return; const id = L.id, to = raiseTo; raiseOpen = false; commit('act', [id, 'raise', to]); clink(3); };
     upd();
   }
 }
