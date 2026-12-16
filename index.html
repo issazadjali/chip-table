@@ -192,7 +192,7 @@ input[type=range]{width:100%;margin:14px 0 10px;accent-color:var(--gold);height:
 <div class="sheet" id="sheet"><div class="grab"></div><div id="sheetBody"></div></div>
 <div class="toast" id="toast"></div>
 
-<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.14.1/dist/mqtt.min.js"></script>
 <script src="engine.js"></script>
 <script>
 {
@@ -245,11 +245,12 @@ function toast(msg, err) {
   clearTimeout(tt); tt = setTimeout(() => { t.className = 'toast' + (err ? ' err' : ''); }, err ? 3200 : 2400);
 }
 
-// ---------- sync: the host phone runs the table, friends connect to it ----------
-const PEER_CFG = window.__PEER_CFG || { debug: 0 };
-const PREFIX = 'chiptable-v1-';
-let role = null, peer = null, hostConn = null, reqN = 0, lastSeen = 0, retryT = null, wakeLock = null;
-const conns = new Set(), pending = new Map();
+// ---------- sync: the host phone runs the table; phones talk through two public relay servers ----------
+const BROKERS = window.__MQTT_URLS || ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const TOPIC = (c) => 'chiptable/v1/' + c + '/';
+const ME = (ls.get('cid') || (ls.set('cid', 'c' + Math.random().toString(36).slice(2, 12)), ls.get('cid')));
+let role = null, clients = [], reqN = 0, lastSeen = 0, wakeLock = null, waitT = null;
+const pending = new Map(), seenOps = [];
 const link = () => location.origin + location.pathname + '#' + code;
 
 function applyOp(s, op, args, v) {
@@ -269,16 +270,29 @@ function applyOp(s, op, args, v) {
   }
 }
 const forWire = (s) => Object.assign({}, s, { hist: [], histN: (s.hist || []).length });
+const pub = (t, obj, retain) => { const m = JSON.stringify(obj); clients.forEach((c) => { try { if (c.connected) c.publish(TOPIC(code) + t, m, { qos: 1, retain: !!retain }); } catch (e) {} }); };
+const anyUp = () => clients.some((c) => c.connected);
+
+function connect(onMsg, subs, persistent) {
+  clients.forEach((c) => { try { c.end(true); } catch (e) {} });
+  clients = BROKERS.map((url, i) => {
+    const c = mqtt.connect(url, { clientId: (persistent ? 'h' : 'g') + ME + i + (persistent ? '' : Math.random().toString(36).slice(2, 6)), clean: !persistent, keepalive: 20, reconnectPeriod: 2000, connectTimeout: 10000, resubscribe: true });
+    c.on('connect', () => { c.subscribe(subs.map((t) => TOPIC(code) + t), { qos: 1 }); if (role === 'host') publishState(); statusNow(); });
+    c.on('message', (topic, buf) => { let m; try { m = JSON.parse(buf.toString()); } catch (e) { return; } onMsg(topic.slice(TOPIC(code).length), m); });
+    c.on('close', statusNow); c.on('offline', statusNow); c.on('error', () => {});
+    return c;
+  });
+}
+function publishState() { pub('state', { s: forWire(S), at: Date.now() }, true); }
 
 function hostApply(op, args, v) {
   const prev = S;
   S = applyOp(S, op, args, v);
   ls.set('host:' + code, S);
-  broadcast();
+  publishState();
   onChange(prev, S);
   render();
 }
-function broadcast() { const m = { t: 'state', s: forWire(S) }; conns.forEach((c) => { try { if (c.open) c.send(m); } catch (e) {} }); }
 
 async function commit(op, args, okMsg) {
   if (busy || !S) return;
@@ -286,59 +300,47 @@ async function commit(op, args, okMsg) {
     try { hostApply(op, args, S.v); if (okMsg) toast(okMsg); } catch (e) { toast(e.message, true); }
     return;
   }
-  if (!hostConn || !hostConn.open) return toast('Not connected to the table yet. Hang on a second', true);
+  if (!anyUp()) return toast('Not connected yet. Hang on a second', true);
   busy = true;
-  const id = ++reqN;
+  const id = ME + '-' + (++reqN) + '-' + Date.now();
   try {
     const res = await new Promise((resolve) => {
       pending.set(id, resolve);
-      hostConn.send({ t: 'op', id, op, args, v: S.v });
-      setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ ok: false, err: 'No answer from the table. Check your connection' }); } }, 9000);
+      pub('op', { id, from: ME, op, args, v: S.v });
+      setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ ok: false, err: 'The host’s phone didn’t answer. Make sure the table is open on it' }); } }, 9000);
     });
     if (!res.ok) toast(res.err || 'That didn’t go through', true); else if (okMsg) toast(okMsg);
   } finally { busy = false; }
 }
 
 function setStatus(txt, bad) { const b = $('banner'); b.textContent = txt; b.classList.toggle('hide', !txt); b.style.color = bad ? '#ffd2cb' : ''; }
-function hostStatus() {
-  if (role !== 'host') return;
-  const n = [...conns].filter((c) => c.open).length;
-  if (peer && peer.open) setStatus('You’re hosting. Keep this phone’s screen on · ' + n + (n === 1 ? ' phone' : ' phones') + ' connected');
-  else setStatus('Getting the table online…', true);
+function statusNow() {
+  if (!role) return;
+  const up = anyUp();
+  if (role === 'host') return setStatus(up ? 'You’re hosting. Keep this page open on your phone while you play' : 'Getting the table online… check your internet', !up);
+  if (!up) return setStatus('Connecting… check your internet', true);
+  if (!S) return setStatus('Looking for table ' + code + '…');
+  setStatus(Date.now() - lastSeen > 45000 ? 'The host’s phone seems away. Ask them to open the table' : '', Date.now() - lastSeen > 45000);
 }
-
-function newPeer(id) {
-  if (peer) { try { peer.destroy(); } catch (e) {} }
-  peer = id ? new Peer(id, PEER_CFG) : new Peer(PEER_CFG);
-  peer.on('disconnected', () => { setTimeout(() => { if (peer && peer.disconnected && !peer.destroyed) try { peer.reconnect(); } catch (e) {} }, 1500); });
-  return peer;
-}
+setInterval(statusNow, 5000);
 
 function host(c, s) {
   code = c; role = 'host'; S = s; me = ls.get('me:' + code);
   ls.set('hosting', code); ls.set('host:' + code, S);
   showGame();
-  const p = newPeer(PREFIX + code);
-  p.on('open', () => { hostStatus(); });
-  p.on('connection', (conn) => {
-    conn.on('open', () => { conns.add(conn); conn.send({ t: 'state', s: forWire(S) }); hostStatus(); });
-    conn.on('data', (m) => {
-      if (!m || typeof m !== 'object') return;
-      if (m.t === 'hello') return conn.send({ t: 'state', s: forWire(S) });
-      if (m.t === 'op') {
-        try { hostApply(String(m.op), m.args, typeof m.v === 'number' ? m.v : null); conn.send({ t: 'res', id: m.id, ok: true }); }
-        catch (e) { conn.send({ t: 'res', id: m.id, ok: false, err: String(e.message || e) }); }
-      }
-    });
-    const drop = () => { conns.delete(conn); hostStatus(); };
-    conn.on('close', drop); conn.on('error', drop);
-  });
-  p.on('error', (e) => {
-    hostStatus();
-    if (e.type === 'unavailable-id') setStatus('This table is already open on another phone or tab. Close it there, then reload here', true);
-    else { clearTimeout(retryT); retryT = setTimeout(() => { if (role === 'host' && (!peer || peer.destroyed || !peer.open)) host(code, S); }, 4000); }
-  });
+  if (typeof mqtt === 'undefined') { setStatus('Couldn’t load the connection part. Check your internet and reload', true); render(); return; }
+  connect((t, m) => {
+    if (t === 'hello') return publishState();
+    if (t === 'op' && m && typeof m.id === 'string' && typeof m.from === 'string') {
+      if (seenOps.includes(m.id)) return; // same request arrives once per relay server
+      seenOps.push(m.id); if (seenOps.length > 300) seenOps.shift();
+      const from = m.from.replace(/[^a-z0-9]/gi, '').slice(0, 20);
+      try { hostApply(String(m.op), m.args, typeof m.v === 'number' ? m.v : null); pub('res/' + from, { id: m.id, ok: true }); }
+      catch (e) { pub('res/' + from, { id: m.id, ok: false, err: String(e.message || e) }); }
+    }
+  }, ['op', 'hello'], true);
   keepAwake();
+  statusNow();
   render();
 }
 
@@ -346,48 +348,29 @@ function join(c) {
   code = c; role = 'guest'; S = null; me = ls.get('me:' + code);
   showGame();
   $('dock').innerHTML = '<div class="say">Connecting to the table…</div>';
-  setStatus('Connecting to table ' + code + '…');
-  const p = newPeer(null);
-  p.on('open', () => connectHost());
-  p.on('error', (e) => {
-    if (e.type === 'peer-unavailable') { setStatus('Can’t find table ' + code + '. Is the host’s phone open on the table? Retrying…', true); }
-    else setStatus('Connection trouble. Retrying…', true);
-    retryLater();
-  });
-}
-function retryLater() { clearTimeout(retryT); retryT = setTimeout(() => { if (role !== 'guest') return; if (!peer || peer.destroyed) join(code); else if (peer.disconnected) { try { peer.reconnect(); } catch (e) {} retryLater(); } else connectHost(); }, 2500); }
-function connectHost() {
-  if (role !== 'guest' || !peer || !peer.open) return;
-  if (hostConn) { try { hostConn.close(); } catch (e) {} }
-  const c = peer.connect(PREFIX + code, { reliable: true });
-  hostConn = c;
-  const giveUp = setTimeout(() => { if (!c.open && hostConn === c) { try { c.close(); } catch (e) {} hostConn = null; retryLater(); } }, 9000);
-  c.on('open', () => { clearTimeout(giveUp); lastSeen = Date.now(); c.send({ t: 'hello' }); setStatus(''); });
-  c.on('data', (m) => {
-    if (!m || typeof m !== 'object') return;
-    lastSeen = Date.now();
-    if (m.t === 'state' && m.s && typeof m.s.v === 'number') {
-      if (S && m.s.v < S.v) return;
+  if (typeof mqtt === 'undefined') { setStatus('Couldn’t load the connection part. Check your internet and reload', true); return; }
+  connect((t, m) => {
+    if (t === 'state' && m && m.s && typeof m.s.v === 'number') {
+      lastSeen = Date.now();
+      if (S && m.s.v <= S.v) return;
       const prev = S; S = m.s;
-      if (prev && prev.v !== S.v) onChange(prev, S);
-      render();
-    } else if (m.t === 'res' && pending.has(m.id)) { const r = pending.get(m.id); pending.delete(m.id); r(m); }
-  });
-  const lost = () => { if (hostConn !== c) return; hostConn = null; setStatus('Lost the table. Reconnecting…', true); retryLater(); };
-  c.on('close', lost); c.on('error', lost);
+      if (prev) onChange(prev, S);
+      render(); statusNow();
+    } else if (t === 'res/' + ME && m && pending.has(m.id)) { lastSeen = Date.now(); const r = pending.get(m.id); pending.delete(m.id); r(m); }
+  }, ['state', 'res/' + ME], false);
+  clearTimeout(waitT);
+  waitT = setTimeout(() => { if (!S && role === 'guest') $('dock').innerHTML = '<div class="say">Still looking for table <b>' + esc(code) + '</b>. Make sure the host has the table open on their phone.</div>'; }, 10000);
+  statusNow();
 }
-// guests: ping the host and reconnect if it goes quiet (phones sleep, wifi drops)
-setInterval(() => {
-  if (role === 'guest' && hostConn && hostConn.open) {
-    try { hostConn.send({ t: 'hello' }); } catch (e) {}
-    if (Date.now() - lastSeen > 16000) { try { hostConn.close(); } catch (e) {} hostConn = null; setStatus('Lost the table. Reconnecting…', true); retryLater(); }
-  }
-}, 5000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
-  if (role === 'guest' && (!hostConn || !hostConn.open)) retryLater();
-  if (role === 'host') { if (!peer || peer.destroyed) host(code, S); else if (peer.disconnected) try { peer.reconnect(); } catch (e) {} keepAwake(); hostStatus(); }
+  if (document.visibilityState !== 'visible' || !role) return;
+  clients.forEach((c) => { if (!c.connected) try { c.reconnect(); } catch (e) {} });
+  if (role === 'host') { keepAwake(); setTimeout(publishState, 1500); }
+  if (role === 'guest') setTimeout(() => pub('hello', {}), 1500);
+  statusNow();
 });
+// guests ask for a fresh copy now and then (cheap safety net)
+setInterval(() => { if (role === 'guest' && anyUp()) pub('hello', {}); }, 20000);
 async function keepAwake() { try { if ('wakeLock' in navigator && (!wakeLock || wakeLock.released)) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
 
 function showGame() {
@@ -422,7 +405,6 @@ $('createBtn').addEventListener('click', () => {
     for (const n of names) s = Poker.addPlayer(s, n);
     s.hist = [];
   } catch (e) { return toast(e.message, true); }
-  if (typeof Peer === 'undefined') return toast('Couldn’t load the connection library. Check your internet and reload', true);
   host(newCode(), s);
   setTimeout(openInvite, 600);
 });
@@ -443,7 +425,7 @@ function openInvite() {
     el.innerHTML = '<h2>Invite your friends</h2><p class="mute" style="margin-top:-4px">Send this link. They tap it, pick their name, and that’s it. No sign-in.</p>' +
       '<div class="prow" style="margin-bottom:12px"><div class="who" style="overflow-wrap:anywhere;-webkit-user-select:all;user-select:all">' + esc(url) + '</div></div>' +
       '<div class="opts"><a class="btn pri" id="waBtn" href="https://wa.me/?text=' + encodeURIComponent(msg) + '" target="_blank" rel="noopener">Send on WhatsApp</a><button class="btn" id="cpBtn">Copy link</button></div>' +
-      '<p class="mute" style="font-size:14px">Your phone runs the table, so keep this page open with the screen on while you play.</p>';
+      '<p class="mute" style="font-size:14px">Your phone runs the table. After sending the link, come straight back to this page and keep it open while you play.</p>';
     $('cpBtn').onclick = async () => { try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch (e) { toast('Press and hold the link to copy it', true); } };
   });
 }
