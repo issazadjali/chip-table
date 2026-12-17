@@ -325,6 +325,47 @@ test('Seating: add a player between two others, move seats, button survives', ()
   s = P.startHand(s, 0); assert.strictEqual(nm(s, s.hand.button), 'D');
 });
 
+
+test('Elimination: blinds and button skip busted players; heads-up switch is correct', () => {
+  let s = game(['A', 'B', 'C', 'D'], {}, [1000, 1000, 20, 1000]);
+  s = P.startHand(s, 0); // btn A, sb B, bb C (20), D first
+  s = A(s, 'D', 'raise', 100); s = A(s, 'A', 'fold'); s = A(s, 'B', 'fold'); s = A(s, 'C', 'allin');
+  s = P.award(s, [[id(s, 'D')]]);
+  assert.strictEqual(s.players.find((p) => p.name === 'C').status, 'out');
+  s = P.startHand(s, 0); // btn B, sb D, bb A
+  assert.deepStrictEqual([s.hand.button, s.hand.sbId, s.hand.bbId].map((x) => nm(s, x)), ['B', 'D', 'A']);
+  assert.strictEqual(turn(s), 'B');
+});
+
+test('Check-around on every street goes to the winner screen', () => {
+  let s = P.startHand(game(['A', 'B', 'C']), 0);
+  s = A(s, 'A', 'call'); s = A(s, 'B', 'call'); s = A(s, 'C', 'check');
+  for (const ph of ['flop', 'turn', 'river']) { assert.strictEqual(s.hand.phase, ph); s = A(s, 'B', 'check'); s = A(s, 'C', 'check'); s = A(s, 'A', 'check'); }
+  assert.strictEqual(s.hand.phase, 'showdown'); assert.strictEqual(s.hand.pots[0].amt, 30);
+});
+
+test('Bet then folds ends the hand right away; folding when you could check also works', () => {
+  let s = P.startHand(game(['A', 'B', 'C']), 0);
+  s = A(s, 'A', 'call'); s = A(s, 'B', 'call'); s = A(s, 'C', 'check');
+  s = A(s, 'B', 'fold'); // fold with no bet: allowed
+  s = A(s, 'C', 'raise', 20); s = A(s, 'A', 'fold');
+  assert.strictEqual(s.hand, null); assert.strictEqual(stack(s, 'C'), 1020);
+});
+
+test('Four different all-ins: 3 side pots, each paid to the right people, split works', () => {
+  let s = game(['A', 'B', 'C', 'D', 'E'], {}, [50, 150, 300, 1000, 1000]);
+  s = P.setButton(s, id(s, 'E')); s = P.startHand(s, 0); // sb A, bb B, C first
+  s = A(s, 'C', 'allin'); s = A(s, 'D', 'call'); s = A(s, 'E', 'call'); s = A(s, 'A', 'allin'); s = A(s, 'B', 'allin');
+  // D and E still have chips: flop betting continues between them
+  assert.strictEqual(s.hand.phase, 'flop');
+  s = A(s, 'D', 'check'); s = A(s, 'E', 'check'); s = A(s, 'D', 'check'); s = A(s, 'E', 'check'); s = A(s, 'D', 'check'); s = A(s, 'E', 'check');
+  const pots = s.hand.pots.map((p) => [p.amt, p.elig.map((x) => nm(s, x)).sort().join('')]);
+  assert.deepStrictEqual(pots, [[250, 'ABCDE'], [400, 'BCDE'], [450, 'CDE']]);
+  // A wins main, B & D split side 1, E wins side 2
+  s = P.award(s, [[id(s, 'A')], [id(s, 'B'), id(s, 'D')], [id(s, 'E')]]);
+  assert.deepStrictEqual(['A', 'B', 'C', 'D', 'E'].map((n) => stack(s, n)), [250, 200, 0, 700 + 200, 700 + 450]);
+});
+
 // ---------------- fuzz ----------------
 test('Fuzz: thousands of random hands, 2–10 players — chips always add up, action always ends', () => {
   let rnd = 12345; const R = (n) => { rnd = (rnd * 1103515245 + 12345) & 0x7fffffff; return rnd % n; };
@@ -385,6 +426,14 @@ test('Fuzz: thousands of random hands, 2–10 players — chips always add up, a
         }
         const L = P.legal(s);
         assert(L, 'no legal actions during betting');
+        { // first to act on each street is correct
+          const o = h.order, start = h.phase === 'preflop' ? o.indexOf(h.bbId) : o.indexOf(h.button);
+          if (Object.keys(h.acted).length === 0) {
+            let exp = null; for (let k = 1; k <= o.length; k++) { const x = o[(start + k) % o.length]; if (!h.folded[x] && !h.allIn[x]) { exp = x; break; } }
+            if (!(h.phase === 'preflop' && o.length === 2)) assert.strictEqual(L.id, exp, 'wrong first player on ' + h.phase);
+            else assert.strictEqual(L.id, h.button, 'heads-up: button acts first preflop');
+          }
+        }
         const me = s.players.find((p) => p.id === L.id);
         assert(me.stack > 0 && !h.folded[L.id] && !h.allIn[L.id]);
         const opts = [];

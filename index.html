@@ -578,8 +578,13 @@ function confirmAll(btn, txt) {
   return false;
 }
 const locked = () => Date.now() < dockLock; // ignore taps right after the buttons change (stops accidental double taps)
+let dockSig = '';
 function renderDock(L) {
   const s = S, h = s.hand, d = $('dock');
+  // only rebuild the buttons when something they show changed, so a tap is never lost mid-redraw
+  const sig = [s.v, me, raiseOpen, JSON.stringify(picks), ls.get('askedMe:' + code) ? 1 : 0].join('|');
+  if (sig === dockSig && d.childElementCount) return;
+  dockSig = sig;
   const key = (h ? h.no + h.phase + h.toAct : 'idle' + s.handNo);
   if (key !== dockKey) { dockKey = key; dockLock = Date.now() + 500; }
   const ro = canWrite === false && !local;
